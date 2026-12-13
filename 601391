@@ -1,0 +1,324 @@
+//+------------------------------------------------------------------+
+//| MANDOO AI TRADER V1.0 - MT5 Expert Advisor                       |
+//| Rule-based prototype: EMA trend + RSI confirmation + ATR exits.  |
+//| Attach to each Forex or XAUUSD chart you want the EA to trade.   |
+//+------------------------------------------------------------------+
+#property copyright "Mandoo AI Trader"
+#property version   "1.00"
+#property strict
+
+#include <Trade/Trade.mqh>
+
+CTrade trade;
+
+//---- Trading mode
+enum ENUM_MANDOO_MODE
+{
+   MANDOO_AUTO_TRADING = 0,
+   MANDOO_SIGNAL_ONLY  = 1
+};
+input ENUM_MANDOO_MODE TradingMode = MANDOO_AUTO_TRADING;
+
+//---- Strategy settings
+input int    FastEMA             = 20;
+input int    SlowEMA             = 50;
+input int    RSIPeriod           = 14;
+input double BuyRSILevel         = 55.0;
+input double SellRSILevel        = 45.0;
+input int    ATRPeriod           = 14;
+input double StopLossATRMultiple = 2.0;
+input double RewardRiskRatio     = 2.0;
+
+//---- Risk and protection
+input double RiskPercent         = 1.0;   // Risk per trade (% of equity)
+input int    MaxOpenTrades       = 3;     // Across this EA's magic number
+input double DailyLossLimitPct   = 3.0;   // Stop new trades after this daily equity loss; 0 disables
+input int    MaxSpreadPoints     = 0;     // 0 disables spread filter
+input ulong  MagicNumber         = 902090;
+input int    SlippagePoints      = 20;
+
+int fastHandle = INVALID_HANDLE;
+int slowHandle = INVALID_HANDLE;
+int rsiHandle  = INVALID_HANDLE;
+int atrHandle  = INVALID_HANDLE;
+datetime lastBarTime = 0;
+string dailyBaseKey;
+
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   if(FastEMA < 1 || SlowEMA < 2 || FastEMA >= SlowEMA ||
+      RSIPeriod < 2 || ATRPeriod < 2 ||
+      RiskPercent <= 0.0 || RiskPercent > 10.0 ||
+      StopLossATRMultiple <= 0.0 || RewardRiskRatio <= 0.0 ||
+      MaxOpenTrades < 1 || DailyLossLimitPct < 0.0)
+   {
+      Print("Mandoo: invalid input settings. Check EMA, risk and protection values.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+
+   fastHandle = iMA(_Symbol, _Period, FastEMA, 0, MODE_EMA, PRICE_CLOSE);
+   slowHandle = iMA(_Symbol, _Period, SlowEMA, 0, MODE_EMA, PRICE_CLOSE);
+   rsiHandle  = iRSI(_Symbol, _Period, RSIPeriod, PRICE_CLOSE);
+   atrHandle  = iATR(_Symbol, _Period, ATRPeriod);
+
+   if(fastHandle == INVALID_HANDLE || slowHandle == INVALID_HANDLE ||
+      rsiHandle == INVALID_HANDLE || atrHandle == INVALID_HANDLE)
+   {
+      Print("Mandoo: indicator initialization failed. Error: ", GetLastError());
+      return INIT_FAILED;
+   }
+
+   trade.SetExpertMagicNumber(MagicNumber);
+   trade.SetDeviationInPoints(SlippagePoints);
+   trade.SetTypeFillingBySymbol(_Symbol);
+
+   dailyBaseKey = "MandooDailyBase_" + IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))
+                  + "_" + IntegerToString((long)MagicNumber);
+
+   SaveDailyBaselineIfNewDay();
+   Print("Mandoo AI Trader V1.0 initialized on ", _Symbol, " / ", EnumToString(_Period),
+         ". Attach another copy to another chart to trade another symbol.");
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   if(fastHandle != INVALID_HANDLE) IndicatorRelease(fastHandle);
+   if(slowHandle != INVALID_HANDLE) IndicatorRelease(slowHandle);
+   if(rsiHandle  != INVALID_HANDLE) IndicatorRelease(rsiHandle);
+   if(atrHandle  != INVALID_HANDLE) IndicatorRelease(atrHandle);
+}
+
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   if(!IsNewBar()) return;
+
+   SaveDailyBaselineIfNewDay();
+
+   double fast[1], slow[1], rsi[1], atr[1];
+   ArraySetAsSeries(fast, true);
+   ArraySetAsSeries(slow, true);
+   ArraySetAsSeries(rsi, true);
+   ArraySetAsSeries(atr, true);
+
+   // Use the last fully closed candle (shift 1).
+   if(CopyBuffer(fastHandle, 0, 1, 1, fast) != 1 ||
+      CopyBuffer(slowHandle, 0, 1, 1, slow) != 1 ||
+      CopyBuffer(rsiHandle,  0, 1, 1, rsi)  != 1 ||
+      CopyBuffer(atrHandle,  0, 1, 1, atr)  != 1)
+   {
+      Print("Mandoo: indicator data not ready.");
+      return;
+   }
+
+   if(atr[0] <= 0.0) return;
+
+   bool buySignal  = (fast[0] > slow[0] && rsi[0] >= BuyRSILevel);
+   bool sellSignal = (fast[0] < slow[0] && rsi[0] <= SellRSILevel);
+
+   if(!buySignal && !sellSignal) return;
+
+   string direction = buySignal ? "BUY" : "SELL";
+   string message = "Mandoo " + direction + " signal: " + _Symbol +
+                    " | timeframe " + EnumToString(_Period) +
+                    " | RSI " + DoubleToString(rsi[0], 1);
+   Print(message);
+
+   if(TradingMode == MANDOO_SIGNAL_ONLY)
+   {
+      Alert(message);
+      return;
+   }
+
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ||
+      !MQLInfoInteger(MQL_TRADE_ALLOWED))
+   {
+      Print("Mandoo: automated trading is not enabled.");
+      return;
+   }
+
+   if(DailyLossLimitReached())
+   {
+      Print("Mandoo: daily loss limit reached. No new trades until the next server day.");
+      return;
+   }
+
+   if(MaxSpreadPoints > 0)
+   {
+      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      double spreadPoints = (ask - bid) / _Point;
+      if(spreadPoints > MaxSpreadPoints)
+      {
+         Print("Mandoo: spread filter blocked entry. Spread points: ",
+               DoubleToString(spreadPoints, 1));
+         return;
+      }
+   }
+
+   if(CountMyOpenPositions() >= MaxOpenTrades)
+   {
+      Print("Mandoo: maximum open trades reached.");
+      return;
+   }
+
+   // Avoid stacking another position on the same symbol.
+   if(PositionSelect(_Symbol) &&
+      (ulong)PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+   {
+      Print("Mandoo: this symbol already has an open Mandoo position.");
+      return;
+   }
+
+   OpenTrade(buySignal, atr[0]);
+}
+
+//+------------------------------------------------------------------+
+bool IsNewBar()
+{
+   datetime currentBar = iTime(_Symbol, _Period, 0);
+   if(currentBar == 0 || currentBar == lastBarTime) return false;
+   lastBarTime = currentBar;
+   return true;
+}
+
+//+------------------------------------------------------------------+
+int CountMyOpenPositions()
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+         count++;
+   }
+   return count;
+}
+
+//+------------------------------------------------------------------+
+double CalculateVolume(ENUM_ORDER_TYPE orderType, double entry, double stop)
+{
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double riskMoney = equity * RiskPercent / 100.0;
+   double oneLotProfit = 0.0;
+
+   if(!OrderCalcProfit(orderType, _Symbol, 1.0, entry, stop, oneLotProfit))
+   {
+      Print("Mandoo: could not calculate position risk. Error: ", GetLastError());
+      return 0.0;
+   }
+
+   double oneLotLoss = MathAbs(oneLotProfit);
+   if(oneLotLoss <= 0.0) return 0.0;
+
+   double rawVolume = riskMoney / oneLotLoss;
+   double minVol = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxVol = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double step   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+
+   if(step <= 0.0) return 0.0;
+
+   // Round down so calculated risk does not exceed the requested risk.
+   double volume = MathFloor(rawVolume / step) * step;
+   volume = MathMin(volume, maxVol);
+
+   if(volume < minVol)
+   {
+      Print("Mandoo: calculated lot is below broker minimum; trade skipped to avoid excess risk.");
+      return 0.0;
+   }
+
+   int volumeDigits = 2;
+   if(step >= 1.0) volumeDigits = 0;
+   else if(step >= 0.1) volumeDigits = 1;
+   else if(step >= 0.01) volumeDigits = 2;
+   else if(step >= 0.001) volumeDigits = 3;
+   else volumeDigits = 4;
+
+   return NormalizeDouble(volume, volumeDigits);
+}
+
+//+------------------------------------------------------------------+
+void OpenTrade(bool isBuy, double atrValue)
+{
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol, tick)) return;
+
+   double entry = isBuy ? tick.ask : tick.bid;
+   double stopDistance = atrValue * StopLossATRMultiple;
+   double minStopDistance = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+   if(stopDistance < minStopDistance) stopDistance = minStopDistance;
+
+   double sl = isBuy ? entry - stopDistance : entry + stopDistance;
+   double tpDistance = stopDistance * RewardRiskRatio;
+   double tp = isBuy ? entry + tpDistance : entry - tpDistance;
+
+   int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   sl = NormalizeDouble(sl, digits);
+   tp = NormalizeDouble(tp, digits);
+
+   ENUM_ORDER_TYPE orderType = isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   double volume = CalculateVolume(orderType, entry, sl);
+   if(volume <= 0.0) return;
+
+   bool result = false;
+   if(isBuy)
+      result = trade.Buy(volume, _Symbol, 0.0, sl, tp, "Mandoo AI Trader V1.0 BUY");
+   else
+      result = trade.Sell(volume, _Symbol, 0.0, sl, tp, "Mandoo AI Trader V1.0 SELL");
+
+   if(!result)
+      Print("Mandoo: order failed. Retcode: ", trade.ResultRetcode(),
+            " - ", trade.ResultRetcodeDescription());
+   else
+      Print("Mandoo: order sent. Ticket/deal: ", trade.ResultDeal(),
+            " | volume: ", DoubleToString(volume, 2),
+            " | SL: ", DoubleToString(sl, digits),
+            " | TP: ", DoubleToString(tp, digits));
+}
+
+//+------------------------------------------------------------------+
+int CurrentDateKey()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   return dt.year * 10000 + dt.mon * 100 + dt.day;
+}
+
+//+------------------------------------------------------------------+
+void SaveDailyBaselineIfNewDay()
+{
+   int today = CurrentDateKey();
+   string dateKey = dailyBaseKey + "_date";
+   string equityKey = dailyBaseKey + "_equity";
+
+   if(!GlobalVariableCheck(dateKey) ||
+      (int)GlobalVariableGet(dateKey) != today ||
+      !GlobalVariableCheck(equityKey))
+   {
+      GlobalVariableSet(dateKey, (double)today);
+      GlobalVariableSet(equityKey, AccountInfoDouble(ACCOUNT_EQUITY));
+   }
+}
+
+//+------------------------------------------------------------------+
+bool DailyLossLimitReached()
+{
+   if(DailyLossLimitPct <= 0.0) return false;
+
+   string equityKey = dailyBaseKey + "_equity";
+   if(!GlobalVariableCheck(equityKey)) return false;
+
+   double startEquity = GlobalVariableGet(equityKey);
+   if(startEquity <= 0.0) return false;
+
+   double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double lossThreshold = startEquity * (1.0 - DailyLossLimitPct / 100.0);
+
+   return (currentEquity <= lossThreshold);
+}
+//+------------------------------------------------------------------+
